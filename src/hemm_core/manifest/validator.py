@@ -80,6 +80,16 @@ def validate_manifest(data: dict[str, Any]) -> DeviceManifest:
     # Validate constraint_endpoints version specifiers
     errors.extend(_validate_constraint_endpoints(manifest.constraint_endpoints))
 
+    # Every named actuator action must carry a verify contract (FR-030). The
+    # safe_default is exempt — it is the fallback that runs when verification itself
+    # is unavailable — and is checked separately for a script.
+    for action_name, action in manifest.actions.items():
+        if action.verify is None:
+            errors.append(
+                f"Action '{action_name}' is missing a required 'verify' contract. "
+                "Every actuator action except safe_default must define how success is confirmed."
+            )
+
     if errors:
         raise ValidationError(errors)
 

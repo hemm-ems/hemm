@@ -71,7 +71,20 @@ def apply_interventions(profile: HouseholdProfile, interventions: list[dict[str,
     )
 
 
+# Fraction of an appliance's electrical draw that shows up as internal heat gains.
+# Matches the synthetic generator (`electric_appliances_w * 0.35`).
+_APPLIANCE_GAIN_FACTOR = 0.35
+
+
 def _shift_load(profile: HouseholdProfile, spec: dict[str, Any]) -> HouseholdProfile:
+    """Shift an appliance's events into a target window, conserving energy (FR-024).
+
+    Only the shifted appliance's own power and internal-gains quantum move: the same
+    amount is subtracted from the origin slots and added to the target slots, so the
+    household totals are invariant. The target window must fit inside the horizon and
+    be free of a resource collision — otherwise a structured error is raised rather
+    than dropping the event silently.
+    """
     appliance = str(spec.get("appliance", "dishwasher"))
     window = spec.get("to_window", {})
     earliest = _parse_time(str(window.get("earliest", "11:00")))
@@ -79,19 +92,65 @@ def _shift_load(profile: HouseholdProfile, spec: dict[str, Any]) -> HouseholdPro
     slots = list(profile.slots)
     by_ts = {slot.timestamp: idx for idx, slot in enumerate(slots)}
 
-    for idx, slot in enumerate(list(slots)):
-        matching = [event for event in slot.appliance_events if event.appliance == appliance]
-        if not matching:
-            continue
-        kept = [event for event in slot.appliance_events if event.appliance != appliance]
-        slots[idx] = replace(slot, electric_appliances_w=0.0, appliance_events=kept)
+    for idx in range(len(slots)):
+        matching = [event for event in slots[idx].appliance_events if event.appliance == appliance]
         for event in matching:
+            duration_slots = max(1, event.duration_minutes // profile.resolution_minutes)
+            power_w = (
+                event.energy_kwh / (duration_slots * profile.resolution_minutes / 60.0) * 1000.0
+                if event.energy_kwh
+                else 0.0
+            )
+            gain_w = power_w * _APPLIANCE_GAIN_FACTOR
+
             target_ts = _next_window_start(event.start, earliest, latest)
             target_idx = by_ts.get(target_ts)
-            if target_idx is None:
-                continue
-            duration_slots = max(1, event.duration_minutes // profile.resolution_minutes)
-            power_w = event.energy_kwh / (duration_slots * profile.resolution_minutes / 60.0) * 1000.0
+            if target_idx is None or target_idx + duration_slots > len(slots):
+                msg = (
+                    f"shift_load: appliance '{appliance}' target window "
+                    f"{target_ts.isoformat()} (+{duration_slots} slots) falls outside the profile "
+                    f"horizon; refusing to drop the event silently"
+                )
+                raise ValueError(msg)
+
+            resources = set(event.resource_use)
+            if resources:
+                for off in range(duration_slots):
+                    for other in slots[target_idx + off].appliance_events:
+                        clash = resources.intersection(other.resource_use)
+                        if other.appliance != appliance and clash:
+                            msg = (
+                                f"shift_load: target slot for '{appliance}' at "
+                                f"{slots[target_idx + off].timestamp.isoformat()} already uses "
+                                f"resource(s) {sorted(clash)}"
+                            )
+                            raise ValueError(msg)
+
+            # Move the power/gains quantum, capping each subtraction at what the origin
+            # slot actually holds so nothing goes negative — the same capped amount is
+            # added at the target, so the totals stay conserved.
+            for off in range(duration_slots):
+                oi, tj = idx + off, target_idx + off
+                if oi >= len(slots):
+                    break
+                move_e = min(power_w, slots[oi].electric_appliances_w)
+                move_g = min(gain_w, slots[oi].internal_gains_w)
+                slots[oi] = replace(
+                    slots[oi],
+                    electric_appliances_w=slots[oi].electric_appliances_w - move_e,
+                    internal_gains_w=slots[oi].internal_gains_w - move_g,
+                )
+                slots[tj] = replace(
+                    slots[tj],
+                    electric_appliances_w=slots[tj].electric_appliances_w + move_e,
+                    internal_gains_w=slots[tj].internal_gains_w + move_g,
+                )
+
+            # Relocate the event itself (origin start slot → target start slot).
+            slots[idx] = replace(
+                slots[idx],
+                appliance_events=[e for e in slots[idx].appliance_events if e is not event],
+            )
             shifted = ApplianceEvent(
                 appliance=event.appliance,
                 start=target_ts,
@@ -101,17 +160,10 @@ def _shift_load(profile: HouseholdProfile, spec: dict[str, Any]) -> HouseholdPro
                 resource_use=list(event.resource_use),
                 device_id=event.device_id,
             )
-            for offset in range(duration_slots):
-                j = target_idx + offset
-                if j >= len(slots):
-                    break
-                extra_events = [shifted] if offset == 0 else []
-                slots[j] = replace(
-                    slots[j],
-                    electric_appliances_w=slots[j].electric_appliances_w + power_w,
-                    appliance_events=[*slots[j].appliance_events, *extra_events],
-                    internal_gains_w=slots[j].internal_gains_w + power_w * 0.35,
-                )
+            slots[target_idx] = replace(
+                slots[target_idx],
+                appliance_events=[*slots[target_idx].appliance_events, shifted],
+            )
     return profile.with_slots(slots, source_suffix="interventions")
 
 

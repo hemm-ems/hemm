@@ -562,7 +562,9 @@ class TestThermalModel:
         prices = _make_price_forecast(96, base=0.30)
         weather = _make_cold_weather(96)
 
-        deadline = datetime(2026, 1, 16, 0, 0, tzinfo=UTC)
+        # Deadline at the horizon end, consistent with the price forecast start
+        # (2026-05-06). A past deadline is now diagnosed, not silently clamped (FR-010).
+        deadline = datetime(2026, 5, 7, 0, 0, tzinfo=UTC)
         cw = ConstraintWindow(
             window_id="comfort",
             device_id="test_room",

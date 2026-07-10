@@ -1,5 +1,21 @@
 # HEMM A/B Solver Comparison Report
 
+> ⚠️ **SUPERSEDED — do not trust the numbers below (2026-07-10).**
+>
+> The review remediation (spec `001-review-remediation`) has landed the solver-core
+> physics fixes: battery round-trip losses (FR-001), a feed-in export tariff distinct
+> from the import price (FR-002), terminal-SoC neutrality, ignored-window diagnostics
+> (FR-007), and executed-window metric accumulation (FR-014). The negative-cost rows
+> below (e.g. onboarding −3.45 €, battery_arbitrage −4.56 €) are money-printer
+> artifacts from the *old* battery model and no longer reflect the code.
+>
+> This report is **not yet regenerated** because that is gated on the A/B gate-metric
+> rework (FR-015…FR-019): `plan_stability_ratio` is still ≡ 1.00 by construction, the
+> comfort-violation metric still cannot fail for Backend B, and Backend B still ignores
+> the exogenous/weather forecast — so a fresh run would still contain vacuous PASS rows.
+> Regenerate via `hemm sim compare testdata/scenarios/*.yaml -o docs/ab_comparison_results.md`
+> **after** FR-015…FR-019 land and the standard scenarios carry a `feed_in_price`.
+
 **Generated:** 2026-05-11T05:39:09.412446+00:00
 **Total runtime:** 6.2s
 

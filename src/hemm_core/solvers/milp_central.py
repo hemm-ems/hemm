@@ -6,6 +6,7 @@ Features: piecewise-linear efficiency, plan-change penalty.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -61,6 +62,8 @@ _DEFAULT_INDOOR_TEMP_C = 20.0
 # Big-M for ReachMinTempOnce linearisation (°C headroom)
 _BIG_M_TEMP = 50.0
 
+_LOGGER = logging.getLogger(__name__)
+
 
 def _piecewise_cop(cop_map: list[tuple[float, float]], outdoor_temp: float) -> float:
     """Interpolate COP from a piecewise-linear COP map.
@@ -107,11 +110,15 @@ class MILPCentralSolver:
         outdoor_temp_c: float = 5.0,
         time_limit_seconds: float = 60.0,
         *,
+        feed_in_tariff: float | None = None,
         clock: Clock | None = None,
     ) -> None:
         self._plan_change_penalty = plan_change_penalty
         self._outdoor_temp_c = outdoor_temp_c
         self._time_limit_seconds = time_limit_seconds
+        # Export price (€/kWh). None → exports credited at the import price
+        # (backward-compatible); set below the import price for realistic economics.
+        self._feed_in_tariff = feed_in_tariff
         self._clock: Clock = clock if clock is not None else WallClock()
 
     @property
@@ -176,30 +183,49 @@ class MILPCentralSolver:
                 # Link on/off to power
                 model.power_bounds.add(model.power[did, t] <= bounds[1] * model.on[did, t])
 
-        # Battery SoC tracking
+        # Battery SoC tracking with separate charge/discharge legs (FR-001).
+        # Round-trip losses are real: charging stores power·η_c, discharging drains
+        # |power|/η_d. Modelling power as a single signed variable with one efficiency
+        # made the battery a money printer; here charge and discharge are distinct
+        # non-negative legs linked to net power.
         battery_devs = [did for did, m in device_map.items() if m.type == ManifestType.BATTERY]
         if battery_devs:
+            bat_index = [(d, t) for d in battery_devs for t in range(n_slots)]
             model.soc = pyo.Var(
                 [(d, t) for d in battery_devs for t in range(n_slots + 1)],
                 domain=pyo.NonNegativeReals,
             )
+            model.charge = pyo.Var(bat_index, domain=pyo.NonNegativeReals)
+            model.discharge = pyo.Var(bat_index, domain=pyo.NonNegativeReals)
             model.soc_constraints = pyo.ConstraintList()
+            dt_hours = resolution_minutes / 60.0
             for did in battery_devs:
                 bat = device_map[did]
                 assert isinstance(bat, BatteryManifest)
                 cap = bat.capacity_kwh
+                soc_initial = cap * 0.5
                 # Initial SoC at 50%
-                model.soc_constraints.add(model.soc[did, 0] == cap * 0.5)
+                model.soc_constraints.add(model.soc[did, 0] == soc_initial)
                 for t in range(n_slots):
-                    dt_hours = resolution_minutes / 60.0
-                    # Positive power = charging, negative = discharging
+                    # Net power = charge minus discharge; each leg bounded by its rating.
+                    model.soc_constraints.add(model.power[did, t] == model.charge[did, t] - model.discharge[did, t])
+                    model.soc_constraints.add(model.charge[did, t] <= bat.max_charge_kw)
+                    model.soc_constraints.add(model.discharge[did, t] <= bat.max_discharge_kw)
+                    # SoC dynamics with distinct charge/discharge efficiencies.
                     model.soc_constraints.add(
                         model.soc[did, t + 1]
-                        == model.soc[did, t] + model.power[did, t] * dt_hours * bat.charge_efficiency
+                        == model.soc[did, t]
+                        + model.charge[did, t] * dt_hours * bat.charge_efficiency
+                        - model.discharge[did, t] * dt_hours / bat.discharge_efficiency
                     )
                     # SoC bounds
                     model.soc_constraints.add(model.soc[did, t + 1] >= cap * bat.min_soc_pct / 100.0)
                     model.soc_constraints.add(model.soc[did, t + 1] <= cap * bat.max_soc_pct / 100.0)
+                # Terminal SoC neutrality (SC-001): the horizon may not end below the
+                # starting SoC, so the optimizer cannot dump free initial charge to the
+                # grid. With feed-in ≤ import and round-trip losses this makes a flat
+                # tariff unprofitable — no money printer.
+                model.soc_constraints.add(model.soc[did, n_slots] >= soc_initial)
 
         # ── Thermal model (RC per room) ──────────────────────────────
         outdoor_temps = self._align_weather(weather_forecast, n_slots)
@@ -214,6 +240,9 @@ class MILPCentralSolver:
                     room_heaters[rid].append(did)
 
             room_ids = list(room_devs.keys())
+            # Household internal gains are attributed to a single designated living
+            # zone (FR-009), not duplicated into every room's heat balance.
+            living_zone = room_ids[0]
             # Temperature state variable: T[room, t] for t in 0..n_slots
             model.temp = pyo.Var(
                 [(r, t) for r in room_ids for t in range(n_slots + 1)],
@@ -254,7 +283,8 @@ class MILPCentralSolver:
                         else:
                             # Thermostat loads, water heaters: electrical power ≈ heat
                             q_in += model.power[hid, t]
-                    q_in += internal_gains[t]
+                    if rid == living_zone:
+                        q_in += internal_gains[t]
 
                     # RC dynamics: T[t+1] = T[t] + dt*(Q_in - UA*(T[t] - T_out)) / C
                     model.thermal_constraints.add(
@@ -292,6 +322,7 @@ class MILPCentralSolver:
             n_slots,
             thermal_penalty_terms=thermal_penalty_terms,
         )
+        ignored_windows: list[dict[str, Any]] = []
         self._apply_constraint_windows(
             model,
             constraint_windows,
@@ -300,7 +331,20 @@ class MILPCentralSolver:
             n_slots,
             resolution_minutes,
             thermal_penalty_terms=thermal_penalty_terms,
+            ignored_windows=ignored_windows,
         )
+
+        # Grid exchange split (FR-002): net house power per slot is settled as
+        # import at the price and export at the feed-in tariff. With feed_in == price
+        # (the default) this collapses to price·net and is behaviour-preserving.
+        dt_hours = resolution_minutes / 60.0
+        feed_in = [self._feed_in_tariff if self._feed_in_tariff is not None else prices[t] for t in range(n_slots)]
+        model.grid_import = pyo.Var(model.T, domain=pyo.NonNegativeReals)
+        model.grid_export = pyo.Var(model.T, domain=pyo.NonNegativeReals)
+        model.grid_balance = pyo.ConstraintList()
+        for t in model.T:
+            net = sum(model.power[d, t] for d in model.D) + exogenous_loads[t]
+            model.grid_balance.add(model.grid_import[t] - model.grid_export[t] == net)
 
         # Objective: minimize energy cost + plan-change penalty
         prev_plan_map = self._build_prev_plan_map(previous_plans, device_ids, n_slots)
@@ -316,8 +360,8 @@ class MILPCentralSolver:
                     model.delta_constraints.add(model.delta[d, t] >= prev_val - model.power[d, t])
 
         def obj_rule(m: Any) -> Any:
-            energy_cost = sum(prices[t] * m.power[d, t] * (resolution_minutes / 60.0) for d in m.D for t in m.T)
-            exogenous_cost = sum(prices[t] * exogenous_loads[t] * (resolution_minutes / 60.0) for t in m.T)
+            # Grid settlement: buy imports at the price, sell exports at the feed-in.
+            energy_cost = sum((prices[t] * m.grid_import[t] - feed_in[t] * m.grid_export[t]) * dt_hours for t in m.T)
             # Plan-change penalty (linear via auxiliary variables)
             change_penalty: Any = 0.0
             if prev_plan_map and self._plan_change_penalty > 0:
@@ -326,7 +370,7 @@ class MILPCentralSolver:
             comfort_penalty: Any = 0.0
             if thermal_penalty_terms:
                 comfort_penalty = sum(thermal_penalty_terms)
-            return energy_cost + exogenous_cost + change_penalty + comfort_penalty
+            return energy_cost + change_penalty + comfort_penalty
 
         model.objective = pyo.Objective(rule=obj_rule, sense=pyo.minimize)
 
@@ -373,7 +417,7 @@ class MILPCentralSolver:
             objective_value=obj_val,
             solve_time_seconds=solve_time,
             iterations=1,
-            diagnostics={"n_devices": len(device_ids), "n_slots": n_slots},
+            diagnostics={"n_devices": len(device_ids), "n_slots": n_slots, "ignored_windows": ignored_windows},
         )
 
     def _align_prices(
@@ -433,31 +477,63 @@ class MILPCentralSolver:
         resolution_minutes: int,
         *,
         thermal_penalty_terms: list[Any] | None = None,
+        ignored_windows: list[dict[str, Any]] | None = None,
     ) -> None:
-        """Apply constraint windows to the Pyomo model."""
+        """Apply constraint windows to the Pyomo model.
+
+        Windows the solver cannot honour are recorded in ``ignored_windows`` and
+        logged (FR-007) rather than dropped silently or clamped (FR-010).
+        """
         if thermal_penalty_terms is None:
             thermal_penalty_terms = []
+        if ignored_windows is None:
+            ignored_windows = []
+
+        def ignore(cw: ConstraintWindow, reason: str) -> None:
+            ignored_windows.append({"window_id": cw.window_id, "device_id": cw.device_id, "reason": reason})
+            _LOGGER.warning("Constraint window %s for device %s ignored: %s", cw.window_id, cw.device_id, reason)
+
+        # "Achievement by deadline" requirements are meaningless if the deadline
+        # falls outside the horizon; interval requirements still cover the horizon.
+        achievement = (MinSocUntil, MinEnergyUntil, ReachMinTempOnce)
 
         for cw in constraint_windows:
             if cw.device_id not in device_map:
+                ignore(cw, "unknown_device")
                 continue
 
-            deadline_slot = self._time_to_slot(cw.deadline, t0, resolution_minutes, n_slots)
+            raw_slot = int((cw.deadline - t0).total_seconds() / (resolution_minutes * 60))
             req = cw.requirement
+            if raw_slot < 0:
+                ignore(cw, "deadline_in_past")
+                continue
+            # raw_slot == n_slots is the horizon boundary (deadline at horizon end) and
+            # is enforceable; only strictly-beyond deadlines are out of reach.
+            if raw_slot > n_slots and isinstance(req, achievement):
+                ignore(cw, "deadline_beyond_horizon")
+                continue
+            deadline_slot = min(raw_slot, n_slots - 1)
 
             if isinstance(req, ForbiddenWindow):
-                # Device must not operate during this window (up to deadline)
+                # Device must not operate during this window (up to deadline).
+                is_storage = getattr(device_map[cw.device_id], "type", None) == ManifestType.BATTERY
                 for t in range(min(deadline_slot + 1, n_slots)):
                     model.constraint_windows.add(model.on[cw.device_id, t] == 0)
+                    # For storage the on-binary only gates charging; forbid discharge
+                    # too so "off" really means off (FR-031).
+                    if is_storage:
+                        model.constraint_windows.add(model.power[cw.device_id, t] == 0)
 
             elif isinstance(req, MinSocUntil):
                 # Battery SoC must be >= target by deadline
-                if cw.device_id in [d for d, m in device_map.items() if m.type == ManifestType.BATTERY]:
+                if device_map[cw.device_id].type == ManifestType.BATTERY:
                     bat = device_map[cw.device_id]
                     assert isinstance(bat, BatteryManifest)
                     target_kwh = bat.capacity_kwh * req.min_soc_pct / 100.0
                     if deadline_slot < n_slots:
                         model.constraint_windows.add(model.soc[cw.device_id, deadline_slot + 1] >= target_kwh)
+                else:
+                    ignore(cw, "min_soc_on_non_battery")
 
             elif isinstance(req, MinEnergyUntil):
                 # Cumulative energy must be >= target by deadline
@@ -483,6 +559,10 @@ class MILPCentralSolver:
                         model.constraint_windows.add(model.temp[room_id, t] - target >= -_BIG_M_TEMP * (1 - r_var))
                     # At least one must be reached
                     model.constraint_windows.add(sum(reached_vars) >= 1)
+                else:
+                    # e.g. ReachMinTempOnce on a WaterHeater: no temperature state
+                    # exists for this device, so the constraint is unenforceable here.
+                    ignore(cw, "unmodeled_temperature")
 
             elif isinstance(req, HoldTempBand):
                 # Soft comfort band: T[room, t] in [min_temp, max_temp]
@@ -497,6 +577,8 @@ class MILPCentralSolver:
                         # T[t] - s_hi <= max_temp
                         model.constraint_windows.add(model.temp[room_id, t] - s_hi <= req.max_temp_c)
                         thermal_penalty_terms.append(cw.priority_penalty * (s_lo + s_hi))
+                else:
+                    ignore(cw, "unmodeled_temperature")
 
             elif isinstance(req, MinRuntimePerDay):
                 # Sum of on-variables must be >= min_hours / resolution
@@ -586,7 +668,10 @@ class MILPCentralSolver:
             for cw in constraint_windows:
                 if cw.device_id not in device_ids:
                     continue
-                deadline_slot = self._time_to_slot(cw.deadline, t0, resolution_minutes, n_slots)
+                raw_slot = int((cw.deadline - t0).total_seconds() / (resolution_minutes * 60))
+                if raw_slot < 0:
+                    continue  # expired window — not applied, so not a reason
+                deadline_slot = min(raw_slot, n_slots - 1)
                 for t in range(min(deadline_slot + 1, n_slots)):
                     constrained_slots.add((cw.device_id, t))
 

@@ -156,11 +156,12 @@ class BatteryConsumer(ConsumerModel):
                 damping = 1.0 / (1.0 + plan_change_penalty * 10)
                 powers[t] = prev + change * damping
 
-            # Update SoC
+            # Update SoC with distinct round-trip efficiencies (FR-001): charging
+            # stores less than drawn, discharging drains more than delivered.
             if powers[t] > 0:
                 soc += powers[t] * dt_hours * bat.charge_efficiency
             else:
-                soc += powers[t] * dt_hours  # discharge (power is negative)
+                soc += powers[t] * dt_hours / bat.discharge_efficiency  # power is negative
 
             # Clamp SoC
             soc = max(min_soc, min(max_soc, soc))
@@ -237,9 +238,10 @@ class EVChargerConsumer(ConsumerModel):
                 for t in range(min(slot + 1, n_slots)):
                     forbidden_slots.add(t)
 
-        # If no target, charge minimally at cheapest times
+        # No active constraint window → no demand (FR-033). The EV only charges to
+        # meet a required energy/SoC target; it must not invent charge slots.
         if energy_target_kwh == 0:
-            energy_target_kwh = ev.max_charge_kw * dt_hours * 4  # 4 slots default
+            return powers
 
         # Select cheapest slots before deadline for charging
         available = [(prices[t], t) for t in range(min(deadline_slot + 1, n_slots)) if t not in forbidden_slots]

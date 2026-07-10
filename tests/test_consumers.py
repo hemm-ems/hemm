@@ -291,7 +291,14 @@ class TestEVChargerConsumer:
     def test_charges_at_cheapest_slots(self) -> None:
         consumer = EVChargerConsumer(_make_ev())
         prices = _varying_prices()
-        powers = consumer.respond_to_prices(prices, N_SLOTS, RESOLUTION, [], T0)
+        cw = ConstraintWindow(
+            window_id="ev_target",
+            device_id="ev_1",
+            deadline=T0 + timedelta(hours=8),
+            requirement=MinEnergyUntil(min_energy_kwh=15.0),
+            priority_penalty=10.0,
+        )
+        powers = consumer.respond_to_prices(prices, N_SLOTS, RESOLUTION, [cw], T0)
         # Should charge during cheap periods
         assert any(p > 0 for p in powers)
         # Charging slots should tend to be cheap ones
@@ -300,6 +307,13 @@ class TestEVChargerConsumer:
             avg_charging_price = sum(prices[i] for i in charging_slots) / len(charging_slots)
             avg_all_price = sum(prices) / len(prices)
             assert avg_charging_price <= avg_all_price
+
+    @pytest.mark.unit
+    def test_no_window_means_zero_demand(self) -> None:
+        """FR-033: an EV with no active constraint window invents no charge slots."""
+        consumer = EVChargerConsumer(_make_ev())
+        powers = consumer.respond_to_prices(_varying_prices(), N_SLOTS, RESOLUTION, [], T0)
+        assert all(p == 0 for p in powers)
 
     @pytest.mark.unit
     def test_meets_energy_target(self) -> None:

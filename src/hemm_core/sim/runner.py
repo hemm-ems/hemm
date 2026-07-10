@@ -119,6 +119,7 @@ class SimRunner:
                 intervention_windows = intervention_result.constraint_windows
                 comfort_overrides = intervention_result.comfort_overrides
                 metrics.applied_interventions = intervention_result.applied_ids
+                self._validate_comfort_overrides(comfort_overrides, manifests)
                 conflicts = validate_profile(household_profile)
                 if conflicts:
                     return SimResult(
@@ -142,13 +143,35 @@ class SimRunner:
 
         # Set up constraint windows
         self._constraint_mgr.clear()
+        declared_ids: set[str] = set()
         for cw_data in scenario.constraint_windows:
-            cw = ConstraintWindow(**cw_data)
+            cw = self._build_constraint_window(cw_data, t0)
+            declared_ids.add(cw.window_id)
             self._constraint_mgr.add(cw)
         for cw in intervention_windows:
+            declared_ids.add(cw.window_id)
             self._constraint_mgr.add(cw)
         for cw in self._dhw_windows(household_profile, manifests, scenario):
             self._constraint_mgr.add(cw)
+
+        # Fail loud when a scenario declares constraint windows but none are active at
+        # t0 — e.g. every deadline has expired (FR-012). Otherwise the solver runs
+        # unconstrained and reports a misleading green result.
+        if declared_ids:
+            active_ids = {w.window_id for w in self._constraint_mgr.get_active(now=t0)}
+            if declared_ids.isdisjoint(active_ids):
+                return SimResult(
+                    scenario_name=scenario.name,
+                    days_simulated=0,
+                    total_solve_time_seconds=self._clock.monotonic() - start_time,
+                    metrics=metrics,
+                    success=False,
+                    error=(
+                        "No declared constraint window is active at scenario start (t0); "
+                        "all windows have expired. Use deadline_offset_hours or a scenario "
+                        "start anchor so windows stay active at run time."
+                    ),
+                )
 
         # Run simulation day by day
         all_plans: list[PlanMessage] = []
@@ -198,15 +221,29 @@ class SimRunner:
                     metrics.plan_changes += 1
                 previous_plans = result.plans
 
-                # Accumulate cost
-                for plan in result.plans:
-                    for i, slot in enumerate(plan.slots):
-                        price = price_forecast[i][1] if i < len(price_forecast) else 0.30
-                        dt_hours = scenario.resolution_minutes / 60.0
-                        metrics.total_cost_eur += slot.power_kw * dt_hours * price
-                        metrics.total_energy_kwh += abs(slot.power_kw) * dt_hours
+                # Accumulate cost over the executed window only (FR-014): on a
+                # rolling horizon each day contributes just its first 24 h, so
+                # overlapping look-ahead slots are not double counted.
+                dt_hours = scenario.resolution_minutes / 60.0
+                exec_slots = self._executed_slot_count(scenario)
+                feed_in_price = scenario.price_params.get("feed_in_price")
+                for i in range(exec_slots):
+                    price = price_forecast[i][1] if i < len(price_forecast) else 0.30
+                    feed_in = feed_in_price if feed_in_price is not None else price
+                    # Net device grid exchange this slot: exports are credited at the
+                    # feed-in tariff, not the import price (FR-002).
+                    net_kw = sum(plan.slots[i].power_kw for plan in result.plans if i < len(plan.slots))
+                    if net_kw >= 0:
+                        metrics.total_cost_eur += net_kw * dt_hours * price
+                    else:
+                        metrics.total_cost_eur += net_kw * dt_hours * feed_in
+                    for plan in result.plans:
+                        if i < len(plan.slots):
+                            metrics.total_energy_kwh += abs(plan.slots[i].power_kw) * dt_hours
                 if exogenous is not None:
-                    self._accumulate_exogenous_metrics(metrics, result.plans, exogenous, price_forecast, scenario)
+                    self._accumulate_exogenous_metrics(
+                        metrics, result.plans, exogenous, price_forecast, scenario, exec_slots
+                    )
             else:
                 metrics.constraint_violations += 1
 
@@ -241,6 +278,41 @@ class SimRunner:
             if "off_peak_price" in scenario.price_params:
                 params["off_peak_price"] = scenario.price_params["off_peak_price"]
         return params
+
+    def _validate_comfort_overrides(self, overrides: list[ComfortOverride], manifests: list[Any]) -> None:
+        """Reject comfort overrides with an unknown `when` guard or zone up front (FR-025)."""
+        rooms = {m.device_id for m in manifests if isinstance(m, RoomManifest)}
+        for override in overrides:
+            _matches_when(override.when, 0)  # raises on an unknown expression
+            if override.zone not in rooms:
+                msg = f"comfort override references unknown zone '{override.zone}'; known rooms: {sorted(rooms)}"
+                raise ValueError(msg)
+
+    def _build_constraint_window(self, data: dict[str, Any], t0: datetime) -> ConstraintWindow:
+        """Build a ConstraintWindow, resolving a relative deadline against t0 (FR-011).
+
+        ``deadline_offset_hours`` is an offset from the scenario start, so a scenario
+        stays valid at any wall-clock date instead of pinning an absolute deadline that
+        silently expires. An absolute ``deadline`` is still accepted.
+        """
+        data = dict(data)
+        offset = data.pop("deadline_offset_hours", None)
+        if offset is not None:
+            data["deadline"] = t0 + timedelta(hours=float(offset))
+        if data.get("created_at") is None:
+            data["created_at"] = t0
+        return ConstraintWindow(**data)
+
+    def _executed_slot_count(self, scenario: Scenario) -> int:
+        """Number of slots actually executed per day (the first 24 h of the plan).
+
+        On a rolling horizon (``horizon_hours`` > 24) only this executed window is
+        realised before the next day's replan, so metrics must not count the
+        overlapping look-ahead slots (FR-014).
+        """
+        horizon_slots = scenario.horizon_hours * 60 // scenario.resolution_minutes
+        day_slots = 24 * 60 // scenario.resolution_minutes
+        return min(horizon_slots, day_slots)
 
     def _scenario_start(self, scenario: Scenario) -> datetime:
         raw = scenario.household.get("start") if scenario.household else None
@@ -303,9 +375,13 @@ class SimRunner:
                     comfort_max[room_id] = 23.5
             for override in comfort_overrides:
                 if _matches_when(override.when, slot.presence):
-                    room_id = override.zone if override.zone in rooms else (rooms[0] if rooms else override.zone)
-                    comfort_min[room_id] = override.min_temp_c
-                    comfort_max[room_id] = override.max_temp_c
+                    # No silent rooms[0] fallback (FR-025): an unknown zone is an error,
+                    # already surfaced by _validate_comfort_overrides before the day loop.
+                    if override.zone not in rooms:
+                        msg = f"comfort override references unknown zone '{override.zone}'; rooms: {rooms}"
+                        raise ValueError(msg)
+                    comfort_min[override.zone] = override.min_temp_c
+                    comfort_max[override.zone] = override.max_temp_c
             slots.append(
                 ExogenousSlot(
                     timestamp=slot.timestamp,
@@ -328,12 +404,13 @@ class SimRunner:
         exogenous: ExogenousForecast,
         price_forecast: list[tuple[datetime, float]],
         scenario: Scenario,
+        exec_slots: int,
     ) -> None:
         dt_hours = scenario.resolution_minutes / 60.0
         household_energy = 0.0
         household_cost = 0.0
         dhw_energy = 0.0
-        for i, slot in enumerate(exogenous.slots):
+        for i, slot in enumerate(exogenous.slots[:exec_slots]):
             price = price_forecast[i][1] if i < len(price_forecast) else 0.30
             household_energy += slot.electric_load_kw * dt_hours
             household_cost += slot.electric_load_kw * dt_hours * price
@@ -347,10 +424,20 @@ class SimRunner:
         metrics.total_cost_eur += household_cost
 
 
+_KNOWN_WHEN = {"presence==0", "presence>0"}
+
+
 def _matches_when(expression: str, presence: int) -> bool:
+    """Evaluate a comfort-override `when` guard.
+
+    Raises on an unrecognised expression instead of silently defaulting to True
+    (FR-025) — a scenario that mistypes a guard must fail loud, not apply the
+    override unconditionally.
+    """
     normalized = expression.replace(" ", "")
     if normalized == "presence==0":
         return presence == 0
     if normalized == "presence>0":
         return presence > 0
-    return True
+    msg = f"Unknown comfort-override 'when' expression: {expression!r}. Known: {sorted(_KNOWN_WHEN)}"
+    raise ValueError(msg)
